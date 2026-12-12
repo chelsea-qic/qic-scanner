@@ -651,6 +651,500 @@ function registerCard() {
 
 window.addEventListener('pagehide', stopCamera);
 
+
+</script>
+
+<style>
+  .stats-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    text-align: center;
+    gap: 12px;
+    margin-top: 16px;
+    border-top: 1px solid #eee;
+    padding-top: 16px;
+  }
+
+  .stats-total {
+    font-size: 44px;
+    font-weight: bold;
+    color: #5946A8;
+    text-align: center;
+    margin: 8px 0;
+  }
+
+  .stats-number {
+    font-size: 26px;
+    font-weight: bold;
+  }
+
+  .stats-label {
+    font-size: 13px;
+    color: #666;
+    text-align: center;
+  }
+
+  .visitor-button {
+    background: white;
+    color: #5946A8;
+    border: 2px solid #5946A8;
+  }
+
+  textarea {
+    width: 100%;
+    padding: 12px;
+    border: 1px solid #ccc;
+    border-radius: 8px;
+    font: inherit;
+    resize: vertical;
+  }
+
+  .warning {
+    color: #946200;
+    background: #fff5d6;
+    border-radius: 10px;
+  }
+
+  #loginMessage {
+    color: #b3261e;
+    text-align: center;
+    font-size: 14px;
+  }
+</style>
+
+<script>
+
+let verifiedPin = '';
+let loggedIn = false;
+let loginPending = false;
+
+const pinInput = document.getElementById('pin');
+const loginPanel = pinInput.closest('.panel');
+const scannerPanel = document
+  .getElementById('video').closest('.panel');
+
+scannerPanel.classList.add('hidden');
+
+loginPanel.insertAdjacentHTML('afterbegin', `
+  <h2 style="text-align:center">Volunteer Login</h2>
+  <p style="text-align:center;color:#666">
+    Enter your access code to begin.
+  </p>
+`);
+
+loginPanel.insertAdjacentHTML('beforeend', `
+  <button id="loginButton" onclick="login()">
+    Unlock Scanner
+  </button>
+  <p id="loginMessage" role="status"></p>
+`);
+
+loginPanel.insertAdjacentHTML('afterend', `
+  <div id="sessionPanel" class="panel hidden">
+    <div style="color:#167344;text-align:center">
+      ✓ Volunteer access verified
+    </div>
+    <button class="secondary" onclick="logout()">
+      Log Out
+    </button>
+  </div>
+
+  <div id="statsPanel" class="panel hidden">
+    <div class="stats-label">Today's check-ins</div>
+    <div id="totalCount" class="stats-total">0</div>
+
+    <div class="stats-grid">
+      <div>
+        <div id="memberCount" class="stats-number">0</div>
+        <div class="stats-label">Member visits</div>
+      </div>
+      <div>
+        <div id="visitorCount" class="stats-number">0</div>
+        <div class="stats-label">Drop-in visits</div>
+      </div>
+    </div>
+
+    <button class="secondary" onclick="refreshStats()">
+      Refresh Totals
+    </button>
+  </div>
+`);
+
+scannerPanel.insertAdjacentHTML('beforeend', `
+  <hr style="border:0;border-top:1px solid #eee;
+             margin-top:20px">
+
+  <button class="visitor-button" onclick="openVisitor()">
+    + Check In Drop-In Visitor
+  </button>
+`);
+
+document.getElementById('registration')
+  .insertAdjacentHTML('afterend', `
+    <div id="visitorPanel" class="panel hidden">
+
+      <h2>Drop-In Visitor</h2>
+
+      <p>No membership required.
+         Record one check-in per visitor.</p>
+
+      <label for="visitorNote">
+        Quick note (optional)
+      </label>
+
+      <textarea id="visitorNote"
+        rows="3"
+        maxlength="250"
+        placeholder="e.g. First-time visitor, resource inquiry">
+      </textarea>
+
+      <p style="font-size:12px;color:#666">
+        Please avoid names and sensitive personal information.
+      </p>
+
+      <button id="visitorSave" onclick="saveVisitor()">
+        Record Visitor Check-In
+      </button>
+
+      <button class="secondary" onclick="closeVisitor()">
+        Cancel
+      </button>
+    </div>
+`);
+
+function showElement(id, show) {
+  document.getElementById(id)
+    .classList.toggle('hidden', !show);
+}
+
+function getPin() {
+  return verifiedPin;
+}
+
+function requirePin() {
+  if (!loggedIn || !verifiedPin) {
+    status('Please log in first.', 'error');
+    return false;
+  }
+  return true;
+}
+
+async function apiRequest(action, extra = {}, pin = verifiedPin) {
+
+  const response = await fetch(API_URL, {
+    method: 'POST',
+    redirect: 'follow',
+    credentials: 'omit',
+    headers: {
+      'Content-Type': 'text/plain;charset=UTF-8'
+    },
+    body: JSON.stringify({
+      ...extra,
+      action: action,
+      pin: pin
+    })
+  });
+
+  if (!response.ok) {
+    throw new Error('Unable to connect to Google.');
+  }
+
+  const result = await response.json();
+
+  if (result.status === 'error') {
+    throw new Error(result.message);
+  }
+
+  return result;
+}
+
+function updateStats(stats) {
+  if (!stats || !loggedIn) return;
+
+  document.getElementById('totalCount')
+    .textContent = stats.total;
+
+  document.getElementById('memberCount')
+    .textContent = stats.members;
+
+  document.getElementById('visitorCount')
+    .textContent = stats.visitors;
+}
+
+async function login() {
+
+  if (loginPending || loggedIn) return;
+
+  const enteredPin = pinInput.value;
+  const message = document.getElementById('loginMessage');
+  const button = document.getElementById('loginButton');
+
+  if (!enteredPin) {
+    message.textContent = 'Enter your access code.';
+    return;
+  }
+
+  loginPending = true;
+  button.disabled = true;
+  button.textContent = 'Verifying...';
+  message.textContent = '';
+
+  try {
+
+    const result = await apiRequest(
+      'login', {}, enteredPin
+    );
+
+    if (result.status !== 'success' || !result.stats) {
+      throw new Error('Login could not be verified.');
+    }
+
+    verifiedPin = enteredPin;
+    loggedIn = true;
+    pinInput.value = '';
+
+    loginPanel.classList.add('hidden');
+    scannerPanel.classList.remove('hidden');
+
+    showElement('sessionPanel', true);
+    showElement('statsPanel', true);
+
+    updateStats(result.stats);
+
+    status('Ready to check in a visitor.');
+
+  } catch (error) {
+
+    message.textContent = error.message;
+
+  } finally {
+
+    loginPending = false;
+    button.disabled = false;
+    button.textContent = 'Unlock Scanner';
+
+  }
+}
+
+pinInput.addEventListener('keydown', event => {
+  if (event.key === 'Enter') login();
+});
+
+function logout() {
+
+  if (busy || loginPending) {
+    status('Please wait for the current request to finish.');
+    return;
+  }
+
+  stopCamera();
+  cancelRegistration();
+  closeVisitor();
+
+  verifiedPin = '';
+  loggedIn = false;
+  pinInput.value = '';
+
+  scannerPanel.classList.add('hidden');
+  loginPanel.classList.remove('hidden');
+
+  showElement('sessionPanel', false);
+  showElement('statsPanel', false);
+
+  document.getElementById('loginMessage')
+    .textContent = '';
+}
+
+async function refreshStats() {
+
+  if (!loggedIn || busy) return;
+
+  const sessionPin = verifiedPin;
+
+  try {
+    const result = await apiRequest('stats');
+
+    if (loggedIn && verifiedPin === sessionPin) {
+      updateStats(result.stats);
+    }
+
+  } catch (error) {
+    if (loggedIn) {
+      status('Could not refresh totals: ' +
+             error.message, 'error');
+    }
+  }
+}
+
+// Refresh totals every 30 seconds.
+setInterval(refreshStats, 30000);
+
+function openVisitor() {
+
+  if (busy || !requirePin()) return;
+
+  stopCamera();
+  cancelRegistration();
+
+  document.getElementById('visitorNote').value = '';
+
+  showElement('visitorPanel', true);
+
+  scannerPanel.classList.add('hidden');
+
+  document.getElementById('visitorNote').focus();
+}
+
+function closeVisitor() {
+
+  if (busy) return;
+
+  showElement('visitorPanel', false);
+
+  document.getElementById('visitorNote').value = '';
+
+  if (loggedIn) {
+    scannerPanel.classList.remove('hidden');
+  }
+}
+
+async function saveVisitor() {
+
+  if (busy || !requirePin()) return;
+
+  setBusy(true);
+
+  const button = document.getElementById('visitorSave');
+
+  button.disabled = true;
+  button.textContent = 'Saving...';
+
+  try {
+
+    const result = await apiRequest('visitor', {
+      note: document.getElementById('visitorNote').value
+    });
+
+    if (result.status !== 'success') {
+      throw new Error('Visitor check-in not confirmed.');
+    }
+
+    updateStats(result.stats);
+
+    setBusy(false);
+    closeVisitor();
+
+    status('✓ Drop-in visitor checked in!', 'success');
+
+  } catch (error) {
+
+    alert(
+      'Check-in not confirmed: ' + error.message +
+      '\nCheck the attendance sheet before retrying.'
+    );
+
+  } finally {
+
+    setBusy(false);
+    button.disabled = false;
+    button.textContent = 'Record Visitor Check-In';
+
+  }
+}
+
+async function submitCheckIn(memberNumber) {
+
+  if (busy || !requirePin()) return;
+
+  setBusy(true);
+  status('Saving check-in...');
+
+  try {
+
+    const result = await apiRequest('checkin', {
+      qrIdentifier: currentIdentifier,
+      memberNumber: memberNumber
+    });
+
+    if (result.status === 'unregistered') {
+
+      document.getElementById('registrationTitle')
+        .textContent = 'New card detected';
+
+      document.getElementById('registrationText')
+        .textContent =
+          'Enter the member number displayed on the card.';
+
+      document.getElementById('registerButton')
+        .textContent = 'Register & Check In';
+
+      showElement('registration', true);
+
+      status('New membership card detected.');
+
+      return;
+    }
+
+    if (result.status === 'duplicate') {
+
+      updateStats(result.stats);
+
+      showElement('registration', false);
+
+      currentIdentifier = null;
+      manualMode = false;
+
+      status(
+        'Member #' + result.memberNumber +
+        ' was already checked in.\n' +
+        'Duplicate prevented.',
+        'warning'
+      );
+
+      return;
+    }
+
+    if (result.status !== 'success') {
+      throw new Error('Check-in could not be confirmed.');
+    }
+
+    updateStats(result.stats);
+
+    showElement('registration', false);
+
+    document.getElementById('memberNumber').value = '';
+
+    currentIdentifier = null;
+    manualMode = false;
+
+    status(
+      '✓ Checked in!\nMember #' +
+      result.memberNumber + '\n' +
+      result.date + ' at ' + result.time,
+      'success'
+    );
+
+    document.getElementById('scanButton')
+      .textContent = 'Scan Next Member';
+
+    if (navigator.vibrate) navigator.vibrate(100);
+
+  } catch (error) {
+
+    status(
+      'Check-in not confirmed: ' + error.message +
+      '\nCheck the attendance sheet before retrying.',
+      'error'
+    );
+
+  } finally {
+
+    setBusy(false);
+
+  }
+}
+
 </script>
 </body>
 </html>
+
