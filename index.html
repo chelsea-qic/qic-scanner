@@ -1,0 +1,656 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QIC Community Check-In</title>
+
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+  background: #f4f2f8;
+  color: #24212b;
+  margin: 0;
+  padding: 18px;
+}
+
+.container {
+  max-width: 480px;
+  margin: auto;
+}
+
+.header {
+  background: #5946A8;
+  color: white;
+  padding: 25px;
+  border-radius: 18px;
+  text-align: center;
+  margin-bottom: 18px;
+}
+
+h1 { font-size: 26px; margin: 0; }
+h2 { font-size: 20px; }
+p { line-height: 1.5; }
+
+.panel {
+  background: white;
+  padding: 20px;
+  border-radius: 16px;
+  margin-bottom: 16px;
+}
+
+button {
+  width: 100%;
+  background: #5946A8;
+  color: white;
+  padding: 16px;
+  border: none;
+  border-radius: 10px;
+  font-size: 17px;
+  font-weight: 600;
+  margin-top: 10px;
+  cursor: pointer;
+}
+
+button.secondary {
+  background: #ebe7f6;
+  color: #5946A8;
+}
+
+button:disabled { opacity: 0.5; }
+
+input {
+  width: 100%;
+  padding: 14px;
+  border: 1px solid #ccc;
+  border-radius: 8px;
+  font-size: 18px;
+  margin-top: 8px;
+}
+
+video {
+  width: 100%;
+  border-radius: 12px;
+  background: #111;
+}
+
+#status {
+  text-align: center;
+  padding: 15px 5px;
+  white-space: pre-line;
+  font-weight: 500;
+}
+
+.success {
+  color: #167344;
+  background: #e9f7ef;
+  border-radius: 10px;
+}
+
+.error { color: #b3261e; }
+
+.hidden { display: none !important; }
+
+.footer {
+  color: #777;
+  text-align: center;
+  font-size: 12px;
+}
+</style>
+</head>
+
+<body>
+<div class="container">
+
+  <div class="header">
+    <h1>Queer in Canton</h1>
+    <p>Community Check-In</p>
+  </div>
+
+  <div class="panel">
+    <label for="pin">Volunteer access PIN</label>
+    <input id="pin" type="password"
+           autocomplete="off"
+           placeholder="Enter access code">
+  </div>
+
+  <div class="panel">
+
+    <video id="video" playsinline muted
+           class="hidden"></video>
+
+    <canvas id="canvas" class="hidden"></canvas>
+
+    <div id="status" role="status" aria-live="polite">
+      Ready to check in a member.
+    </div>
+
+    <button id="scanButton" onclick="startCamera()">
+      Scan Membership Card
+    </button>
+
+    <button id="stopButton" class="secondary hidden"
+            onclick="stopCamera()">
+      Cancel Scan
+    </button>
+
+    <button class="secondary" onclick="openPhoto()">
+      Scan Using Photo
+    </button>
+
+    <input id="photo" type="file"
+           accept="image/*"
+           capture="environment"
+           class="hidden"
+           onchange="scanPhoto(this)">
+
+    <button class="secondary" onclick="manualEntry()">
+      Enter Member Number Manually
+    </button>
+
+  </div>
+
+  <div id="registration" class="panel hidden">
+
+    <h2 id="registrationTitle">New card detected</h2>
+
+    <p id="registrationText">
+      Enter the member number displayed on the card.
+      This is only needed the first time.
+    </p>
+
+    <input id="memberNumber"
+           inputmode="numeric"
+           placeholder="Member number">
+
+    <button id="registerButton" onclick="registerCard()">
+      Register & Check In
+    </button>
+
+    <button class="secondary" onclick="cancelRegistration()">
+      Cancel
+    </button>
+
+  </div>
+
+  <p class="footer">QIC Volunteer Portal</p>
+
+</div>
+
+<script>
+
+const API_URL = 'https://script.google.com/macros/s/AKfycby0nwuHNwpAmlPX_KPUStvMvVlVC7qeIoH0_7obq8E-5C6n83JsZ8Gb566mvZCZs3NW/exec';
+
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+
+const ctx = canvas.getContext('2d', {
+  willReadFrequently: true
+});
+
+let stream = null;
+let scanning = false;
+let busy = false;
+let currentIdentifier = null;
+let manualMode = false;
+let scanSession = 0;
+
+function status(message, type = '') {
+  const el = document.getElementById('status');
+  el.textContent = message;
+  el.className = type;
+}
+
+function getPin() {
+  return document.getElementById('pin').value;
+}
+
+function requirePin() {
+  if (!getPin()) {
+    status('Enter the volunteer PIN first.', 'error');
+    return false;
+  }
+  return true;
+}
+
+function setBusy(value) {
+  busy = value;
+  document.getElementById('scanButton').disabled = value;
+  document.getElementById('registerButton').disabled = value;
+}
+
+function cancelRegistration() {
+  if (busy) return;
+  currentIdentifier = null;
+  manualMode = false;
+
+  document.getElementById('registration')
+    .classList.add('hidden');
+
+  document.getElementById('memberNumber').value = '';
+}
+
+function extractIdentifier(raw) {
+
+  const url = new URL(raw.trim());
+
+  if (url.protocol !== 'https:' ||
+      !['zeffy.com', 'www.zeffy.com'].includes(url.hostname)) {
+    throw new Error('Not a recognized Zeffy card.');
+  }
+
+  const ticket = url.pathname.match(
+    /\/ticket\/([a-f0-9-]{36})(?:\/|$)/i
+  );
+
+  if (ticket) {
+    return 'ticket:' + ticket[1].toLowerCase();
+  }
+
+  const candidates = [
+    ...url.searchParams.values(),
+    ...url.pathname.split('/')
+  ];
+
+  for (const token of candidates) {
+    try {
+      const parts = token.split('.');
+      if (parts.length !== 3) continue;
+
+      let payload = parts[1]
+        .replace(/-/g, '+')
+        .replace(/_/g, '/');
+
+      payload += '='.repeat(
+        (4 - payload.length % 4) % 4
+      );
+
+      const data = JSON.parse(atob(payload));
+
+      const id = data.commandId ||
+                 data.command_id ||
+                 data.commandID;
+
+      if (id && /^[a-zA-Z0-9_-]{1,150}$/.test(id)) {
+        return 'command:' + id;
+      }
+
+    } catch (error) {
+      continue;
+    }
+  }
+
+  throw new Error(
+    'QR code read, but membership identifier not recognized.'
+  );
+}
+
+async function startCamera() {
+
+  if (busy || scanning || !requirePin()) return;
+
+  cancelRegistration();
+
+  if (typeof jsQR !== 'function') {
+    status('QR reader failed to load. Refresh the page.', 'error');
+    return;
+  }
+
+  const session = ++scanSession;
+  setBusy(true);
+
+  try {
+
+    const newStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 }
+      },
+      audio: false
+    });
+
+    if (session !== scanSession) {
+      newStream.getTracks().forEach(track => track.stop());
+      return;
+    }
+
+    stream = newStream;
+    video.srcObject = stream;
+
+    video.classList.remove('hidden');
+
+    await video.play();
+
+    scanning = true;
+
+    document.getElementById('scanButton')
+      .classList.add('hidden');
+
+    document.getElementById('stopButton')
+      .classList.remove('hidden');
+
+    status('Hold the QR code steady in the camera.');
+
+    requestAnimationFrame(scanFrame);
+
+  } catch (error) {
+
+    stopCamera();
+
+    status(
+      'Camera error: ' + error.message +
+      '\nTry Scan Using Photo.',
+      'error'
+    );
+
+  } finally {
+    setBusy(false);
+  }
+}
+
+function scanFrame() {
+
+  if (!scanning) return;
+
+  if (video.readyState >= 2) {
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    ctx.drawImage(video, 0, 0);
+
+    const image = ctx.getImageData(
+      0, 0, canvas.width, canvas.height
+    );
+
+    const code = jsQR(
+      image.data,
+      image.width,
+      image.height,
+      { inversionAttempts: 'attemptBoth' }
+    );
+
+    if (code) {
+      stopCamera();
+      handleScan(code.data);
+      return;
+    }
+  }
+
+  requestAnimationFrame(scanFrame);
+}
+
+function stopCamera() {
+
+  scanSession++;
+  scanning = false;
+
+  if (stream) {
+    stream.getTracks().forEach(track => track.stop());
+    stream = null;
+  }
+
+  video.srcObject = null;
+  video.classList.add('hidden');
+
+  document.getElementById('scanButton')
+    .classList.remove('hidden');
+
+  document.getElementById('stopButton')
+    .classList.add('hidden');
+}
+
+function openPhoto() {
+  if (busy || !requirePin()) return;
+
+  stopCamera();
+  cancelRegistration();
+
+  document.getElementById('photo').click();
+}
+
+async function scanPhoto(input) {
+
+  if (busy || !input.files.length || !requirePin()) return;
+
+  stopCamera();
+  setBusy(true);
+
+  const objectURL = URL.createObjectURL(input.files[0]);
+
+  try {
+
+    status('Reading QR code...');
+
+    const img = new Image();
+
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      img.src = objectURL;
+    });
+
+    let code = null;
+
+    for (const maxSize of [2200, 1400, 900]) {
+
+      const scale = Math.min(
+        1,
+        maxSize / Math.max(img.width, img.height)
+      );
+
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+
+      ctx.drawImage(
+        img, 0, 0, canvas.width, canvas.height
+      );
+
+      const image = ctx.getImageData(
+        0, 0, canvas.width, canvas.height
+      );
+
+      code = jsQR(
+        image.data,
+        image.width,
+        image.height,
+        { inversionAttempts: 'attemptBoth' }
+      );
+
+      if (code) break;
+    }
+
+    if (!code) {
+      throw new Error(
+        'QR code not found. Move closer and try again.'
+      );
+    }
+
+    setBusy(false);
+    await handleScan(code.data);
+
+  } catch (error) {
+
+    status(
+      error.message || 'Unable to read photo.',
+      'error'
+    );
+
+  } finally {
+
+    URL.revokeObjectURL(objectURL);
+    input.value = '';
+    setBusy(false);
+
+  }
+}
+
+async function handleScan(raw) {
+
+  if (busy) return;
+
+  try {
+
+    currentIdentifier = extractIdentifier(raw);
+    manualMode = false;
+
+    await submitCheckIn(null);
+
+  } catch (error) {
+
+    status(error.message, 'error');
+
+  }
+}
+
+async function submitCheckIn(memberNumber) {
+
+  if (busy || !requirePin()) return;
+
+  setBusy(true);
+  status('Saving check-in...');
+
+  try {
+
+    const response = await fetch(API_URL, {
+      method: 'POST',
+      redirect: 'follow',
+      credentials: 'omit',
+      headers: {
+        'Content-Type': 'text/plain;charset=UTF-8'
+      },
+      body: JSON.stringify({
+        pin: getPin(),
+        qrIdentifier: currentIdentifier,
+        memberNumber: memberNumber
+      })
+    });
+
+    if (!response.ok) {
+      throw new Error('Google returned an unexpected response.');
+    }
+
+    const result = await response.json();
+
+    if (result.status === 'error') {
+      throw new Error(result.message);
+    }
+
+    if (result.status === 'unregistered') {
+
+      document.getElementById('registrationTitle')
+        .textContent = 'New card detected';
+
+      document.getElementById('registrationText')
+        .textContent =
+          'Enter the member number displayed on the card.';
+
+      document.getElementById('registerButton')
+        .textContent = 'Register & Check In';
+
+      document.getElementById('registration')
+        .classList.remove('hidden');
+
+      status('New membership card detected.');
+
+      return;
+    }
+
+    if (result.status !== 'success') {
+      throw new Error('Check-in could not be confirmed.');
+    }
+
+    document.getElementById('registration')
+      .classList.add('hidden');
+
+    document.getElementById('memberNumber').value = '';
+
+    currentIdentifier = null;
+    manualMode = false;
+
+    status(
+      '✓ Checked in!\nMember #' +
+      result.memberNumber + '\n' +
+      result.date + ' at ' + result.time,
+      'success'
+    );
+
+    document.getElementById('scanButton')
+      .textContent = 'Scan Next Member';
+
+    if (navigator.vibrate) navigator.vibrate(100);
+
+  } catch (error) {
+
+    status(
+      'Check-in not confirmed: ' + error.message +
+      '\nCheck the attendance sheet before retrying.',
+      'error'
+    );
+
+  } finally {
+
+    setBusy(false);
+
+  }
+}
+
+function manualEntry() {
+
+  if (busy || !requirePin()) return;
+
+  stopCamera();
+  cancelRegistration();
+
+  manualMode = true;
+
+  document.getElementById('registrationTitle')
+    .textContent = 'Manual Check-In';
+
+  document.getElementById('registrationText')
+    .textContent = 'Enter the member number.';
+
+  document.getElementById('registerButton')
+    .textContent = 'Check In';
+
+  document.getElementById('registration')
+    .classList.remove('hidden');
+
+  document.getElementById('memberNumber').focus();
+}
+
+function registerCard() {
+
+  if (busy || !requirePin()) return;
+
+  const member = document
+    .getElementById('memberNumber').value.trim();
+
+  if (!/^\d{1,20}$/.test(member)) {
+    status('Enter a valid member number.', 'error');
+    return;
+  }
+
+  if (manualMode) {
+    currentIdentifier = 'manual:' + member;
+  }
+
+  if (!currentIdentifier) {
+    status('Scan a membership card first.', 'error');
+    return;
+  }
+
+  submitCheckIn(member);
+}
+
+window.addEventListener('pagehide', stopCamera);
+
+</script>
+</body>
+</html>
